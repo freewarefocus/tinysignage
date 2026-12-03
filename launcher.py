@@ -276,7 +276,7 @@ def _compute_https_kiosk_flags(config: dict, server_url: str) -> list[str]:
             # player-only installs where cryptography isn't available.
             from app.tls import compute_spki_sha256
             spki = compute_spki_sha256(cert_path)
-            return [f"--ignore-certificate-errors-spki-list={spki}"]
+            return [f"--ignore-certificate-errors-spki-list={spki}", "--test-type"]
         except Exception as e:
             print(f"WARN: could not compute SPKI hash for {cert_path}: {e}")
 
@@ -284,7 +284,7 @@ def _compute_https_kiosk_flags(config: dict, server_url: str) -> list[str]:
     spki = _fetch_remote_spki_hash(server_url)
     if spki:
         print(f"Remote SPKI hash: {spki}")
-        return [f"--ignore-certificate-errors-spki-list={spki}"]
+        return [f"--ignore-certificate-errors-spki-list={spki}", "--test-type"]
 
     # Tier 3: blanket ignore (last resort — unreliable on recent Chromium)
     print("WARN: could not pin server cert, falling back to --ignore-certificate-errors")
