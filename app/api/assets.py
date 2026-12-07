@@ -17,6 +17,7 @@ from app.media import compute_content_hash, generate_thumbnail
 from app.models import ApiToken, Asset, AssetTag, Playlist, PlaylistItem, Settings, Tag
 
 MAX_HTML_SIZE = 65536  # 64 KB
+BULK_MAX_FILES = 50  # Max files per bulk upload request
 
 # Map MIME types to safe file extensions — prevents storing files with
 # a spoofed extension (e.g. Content-Type image/png + filename evil.html).
@@ -41,6 +42,54 @@ _media_dir = Path(_config["storage"]["media_dir"])
 _thumbs_dir = _media_dir / "thumbs"
 
 router = APIRouter()
+
+
+async def _process_single_upload(file: UploadFile) -> Asset:
+    """Process a single file upload into an Asset object (not yet added to session).
+
+    Returns the Asset with the file written to disk. Caller must add to session.
+    """
+    mimetype = file.content_type or ""
+    if not mimetype.startswith("image/") and not mimetype.startswith("video/"):
+        raise HTTPException(status_code=400, detail=f"Unsupported file type: {file.filename}")
+
+    suffix = _MIME_TO_EXT.get(mimetype, Path(file.filename).suffix)
+    filename = f"{uuid.uuid4()}{suffix}"
+    filepath = _media_dir / filename
+
+    file_size = 0
+    try:
+        with open(filepath, "wb") as f:
+            while chunk := await file.read(1024 * 1024):  # 1MB chunks
+                f.write(chunk)
+                file_size += len(chunk)
+    except Exception:
+        filepath.unlink(missing_ok=True)
+        raise HTTPException(status_code=500, detail="File upload failed")
+
+    if mimetype.startswith("image/"):
+        asset_type = "image"
+    else:
+        asset_type = "video"
+
+    default_dur = 0 if asset_type == "video" else 10
+    asset_id = str(uuid.uuid4())
+    asset = Asset(
+        id=asset_id,
+        name=file.filename or filename,
+        asset_type=asset_type,
+        uri=filename,
+        duration=default_dur,
+        mimetype=mimetype,
+        file_size=file_size,
+    )
+
+    asset.content_hash = compute_content_hash(filepath)
+    thumb = generate_thumbnail(filepath, _thumbs_dir, asset_type, asset.id)
+    if thumb:
+        asset.thumbnail_path = thumb
+
+    return asset
 
 
 @router.get("/assets")
@@ -519,6 +568,101 @@ async def reorder_assets(
                 details={"count": len(items)}, token=_admin, request=request)
     await session.commit()
     return {"ok": True}
+
+
+@router.post("/assets/bulk", status_code=201)
+async def bulk_upload_assets(
+    request: Request,
+    files: list[UploadFile] = File(...),
+    tag_id: str = Form(None),
+    on_duplicate: str = Form("skip"),
+    _admin: ApiToken = Depends(require_editor),
+    session: AsyncSession = Depends(get_session),
+):
+    """Bulk upload multiple asset files.
+
+    - tag_id: optional tag to auto-apply to all uploaded assets
+    - on_duplicate: 'skip' (default), 'replace', or 'allow'
+    - Does NOT auto-add to default playlist (bulk uploads shouldn't pollute playlists)
+    """
+    if not files:
+        raise HTTPException(status_code=400, detail="No files provided")
+    if len(files) > BULK_MAX_FILES:
+        raise HTTPException(status_code=400, detail=f"Max {BULK_MAX_FILES} files per request")
+    if on_duplicate not in ("skip", "replace", "allow"):
+        raise HTTPException(status_code=400, detail="on_duplicate must be skip, replace, or allow")
+
+    # Validate tag exists if provided
+    if tag_id:
+        tag = await session.get(Tag, tag_id)
+        if not tag:
+            raise HTTPException(status_code=404, detail="Tag not found")
+
+    # Build content hash index for dedup
+    existing_hashes: dict[str, str] = {}  # hash -> asset_id
+    if on_duplicate != "allow":
+        result = await session.execute(
+            select(Asset.id, Asset.content_hash).where(Asset.content_hash.isnot(None))
+        )
+        for row in result:
+            existing_hashes[row.content_hash] = row.id
+
+    # Determine starting play_order
+    result = await session.execute(select(func.max(Asset.play_order)))
+    next_order = (result.scalar() or 0) + 1
+
+    uploaded = []
+    skipped = []
+    errors = []
+
+    for file in files:
+        fname = file.filename or "unnamed"
+        try:
+            asset = await _process_single_upload(file)
+        except HTTPException as exc:
+            errors.append({"filename": fname, "error": exc.detail})
+            continue
+
+        # Dedup check
+        if on_duplicate != "allow" and asset.content_hash in existing_hashes:
+            if on_duplicate == "skip":
+                # Clean up the file we just wrote
+                (_media_dir / asset.uri).unlink(missing_ok=True)
+                if asset.thumbnail_path:
+                    (_thumbs_dir / asset.thumbnail_path).unlink(missing_ok=True)
+                skipped.append({"filename": fname, "existing_asset_id": existing_hashes[asset.content_hash]})
+                continue
+            else:  # replace
+                old_id = existing_hashes[asset.content_hash]
+                old_asset = await session.get(Asset, old_id)
+                if old_asset:
+                    # Remove old file
+                    (_media_dir / old_asset.uri).unlink(missing_ok=True)
+                    if old_asset.thumbnail_path:
+                        (_thumbs_dir / old_asset.thumbnail_path).unlink(missing_ok=True)
+                    await session.delete(old_asset)
+
+        asset.play_order = next_order
+        next_order += 1
+        session.add(asset)
+        await session.flush()
+
+        # Auto-tag
+        if tag_id:
+            at = AssetTag(asset_id=asset.id, tag_id=tag_id)
+            session.add(at)
+
+        # Update hash index
+        if asset.content_hash:
+            existing_hashes[asset.content_hash] = asset.id
+
+        uploaded.append({"id": asset.id, "name": asset.name, "filename": fname})
+
+    await audit(session, action="bulk_upload", entity_type="asset", entity_id=None,
+                details={"uploaded": len(uploaded), "skipped": len(skipped), "errors": len(errors)},
+                token=_admin, request=request)
+    await session.commit()
+    return {"uploaded": uploaded, "skipped": skipped, "errors": errors}
 
 
 def _asset_to_dict(asset: Asset, tags: list[dict] | None = None) -> dict:

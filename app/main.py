@@ -20,6 +20,7 @@ from app.api.keypad_widgets import router as keypad_widgets_router
 from app.api.health import router as health_router
 from app.api.layouts import router as layouts_router
 from app.api.logs import router as logs_router
+from app.api.lookup_import import router as lookup_import_router
 from app.api.lookup_tables import router as lookup_tables_router
 from app.api.mrss import router as mrss_router
 from app.api.overrides import router as overrides_router
@@ -117,6 +118,7 @@ app.include_router(playlists_router, prefix="/api")
 app.include_router(devices_router, prefix="/api")
 app.include_router(groups_router, prefix="/api")
 app.include_router(keypad_widgets_router, prefix="/api")
+app.include_router(lookup_import_router, prefix="/api")
 app.include_router(lookup_tables_router, prefix="/api")
 app.include_router(schedules_router, prefix="/api")
 app.include_router(health_router, prefix="/api")

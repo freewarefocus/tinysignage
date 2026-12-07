@@ -3,9 +3,8 @@
 import json
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
 from app.audit import record as audit
 from app.auth import require_editor, require_viewer
@@ -28,8 +27,8 @@ def _table_to_dict(table: LookupTable, entry_count: int = 0) -> dict:
     }
 
 
-def _entry_to_dict(entry: LookupEntry) -> dict:
-    return {
+def _entry_to_dict(entry: LookupEntry, asset_info: dict | None = None) -> dict:
+    d = {
         "id": entry.id,
         "lookup_table_id": entry.lookup_table_id,
         "code": entry.code,
@@ -39,6 +38,10 @@ def _entry_to_dict(entry: LookupEntry) -> dict:
         "is_enabled": entry.is_enabled,
         "created_at": entry.created_at.isoformat() if entry.created_at else None,
     }
+    if asset_info:
+        d["asset_name"] = asset_info.get("name")
+        d["asset_thumbnail_path"] = asset_info.get("thumbnail_path")
+    return d
 
 
 # ---------------------------------------------------------------------------
@@ -209,6 +212,8 @@ async def list_entries(
     table_id: str,
     offset: int = 0,
     limit: int = 50,
+    search: str | None = None,
+    has_media: str | None = None,
     _token: ApiToken = Depends(require_viewer),
     session: AsyncSession = Depends(get_session),
 ):
@@ -216,22 +221,45 @@ async def list_entries(
     if not table:
         raise HTTPException(status_code=404, detail="Lookup table not found")
 
+    base = select(LookupEntry).where(LookupEntry.lookup_table_id == table_id)
+
+    # Search filter: match code or label
+    if search:
+        term = f"%{search}%"
+        base = base.where(
+            or_(LookupEntry.code.ilike(term), LookupEntry.label.ilike(term))
+        )
+
+    # Media filter
+    if has_media == "true":
+        base = base.where(
+            or_(LookupEntry.asset_id.isnot(None), LookupEntry.playlist_id.isnot(None))
+        )
+    elif has_media == "false":
+        base = base.where(LookupEntry.asset_id.is_(None), LookupEntry.playlist_id.is_(None))
+
     total_result = await session.execute(
-        select(func.count(LookupEntry.id)).where(LookupEntry.lookup_table_id == table_id)
+        select(func.count()).select_from(base.subquery())
     )
     total = total_result.scalar() or 0
 
     result = await session.execute(
-        select(LookupEntry)
-        .where(LookupEntry.lookup_table_id == table_id)
-        .order_by(LookupEntry.code)
-        .offset(offset)
-        .limit(limit)
+        base.order_by(LookupEntry.code).offset(offset).limit(limit)
     )
     entries = result.scalars().all()
 
+    # Enrich with asset info
+    asset_ids = [e.asset_id for e in entries if e.asset_id]
+    asset_map: dict[str, dict] = {}
+    if asset_ids:
+        asset_result = await session.execute(
+            select(Asset.id, Asset.name, Asset.thumbnail_path).where(Asset.id.in_(asset_ids))
+        )
+        for row in asset_result:
+            asset_map[row.id] = {"name": row.name, "thumbnail_path": row.thumbnail_path}
+
     return {
-        "items": [_entry_to_dict(e) for e in entries],
+        "items": [_entry_to_dict(e, asset_map.get(e.asset_id)) for e in entries],
         "total": total,
         "offset": offset,
         "limit": limit,
@@ -251,6 +279,16 @@ async def create_entry(
         raise HTTPException(status_code=404, detail="Lookup table not found")
 
     code, label, asset_id, playlist_id, is_enabled = _validate_entry_body(body, table.code_length)
+
+    # FK validation
+    if asset_id:
+        asset = await session.get(Asset, asset_id)
+        if not asset:
+            raise HTTPException(status_code=400, detail="Asset not found")
+    if playlist_id:
+        pl = await session.get(Playlist, playlist_id)
+        if not pl:
+            raise HTTPException(status_code=400, detail="Playlist not found")
 
     # Check uniqueness
     existing = await session.execute(
@@ -277,6 +315,78 @@ async def create_entry(
     await session.commit()
     await session.refresh(entry)
     return _entry_to_dict(entry)
+
+
+@router.delete("/lookup-tables/{table_id}/entries/bulk")
+async def bulk_delete_entries(
+    table_id: str,
+    body: dict,
+    request: Request,
+    _token: ApiToken = Depends(require_editor),
+    session: AsyncSession = Depends(get_session),
+):
+    """Bulk delete entries by ID list. Body: {"ids": ["id1", "id2", ...]}"""
+    table = await session.get(LookupTable, table_id)
+    if not table:
+        raise HTTPException(status_code=404, detail="Lookup table not found")
+
+    ids = body.get("ids", [])
+    if not ids:
+        raise HTTPException(status_code=400, detail="ids list is required")
+
+    result = await session.execute(
+        select(LookupEntry).where(
+            LookupEntry.id.in_(ids),
+            LookupEntry.lookup_table_id == table_id,
+        )
+    )
+    entries = result.scalars().all()
+    deleted = len(entries)
+    for entry in entries:
+        await session.delete(entry)
+
+    await audit(session, action="bulk_delete", entity_type="lookup_entry", entity_id=None,
+                details={"table_id": table_id, "deleted": deleted}, token=_token, request=request)
+    await session.commit()
+    return {"deleted": deleted}
+
+
+@router.patch("/lookup-tables/{table_id}/entries/bulk")
+async def bulk_update_entries(
+    table_id: str,
+    body: dict,
+    request: Request,
+    _token: ApiToken = Depends(require_editor),
+    session: AsyncSession = Depends(get_session),
+):
+    """Bulk enable/disable entries. Body: {"ids": [...], "is_enabled": true|false}"""
+    table = await session.get(LookupTable, table_id)
+    if not table:
+        raise HTTPException(status_code=404, detail="Lookup table not found")
+
+    ids = body.get("ids", [])
+    if not ids:
+        raise HTTPException(status_code=400, detail="ids list is required")
+    if "is_enabled" not in body:
+        raise HTTPException(status_code=400, detail="is_enabled is required")
+
+    result = await session.execute(
+        select(LookupEntry).where(
+            LookupEntry.id.in_(ids),
+            LookupEntry.lookup_table_id == table_id,
+        )
+    )
+    entries = result.scalars().all()
+    updated = 0
+    for entry in entries:
+        entry.is_enabled = body["is_enabled"]
+        updated += 1
+
+    await audit(session, action="bulk_update", entity_type="lookup_entry", entity_id=None,
+                details={"table_id": table_id, "updated": updated, "is_enabled": body["is_enabled"]},
+                token=_token, request=request)
+    await session.commit()
+    return {"updated": updated}
 
 
 @router.patch("/lookup-tables/{table_id}/entries/{entry_id}")
@@ -320,14 +430,16 @@ async def update_entry(
         changes["label"] = body["label"]
 
     if "asset_id" in body or "playlist_id" in body:
-        new_asset = body.get("asset_id", entry.asset_id)
-        new_playlist = body.get("playlist_id", entry.playlist_id)
-        if "asset_id" in body:
-            new_asset = body["asset_id"]
-        if "playlist_id" in body:
-            new_playlist = body["playlist_id"]
+        new_asset = body["asset_id"] if "asset_id" in body else entry.asset_id
+        new_playlist = body["playlist_id"] if "playlist_id" in body else entry.playlist_id
         if new_asset and new_playlist:
             raise HTTPException(status_code=400, detail="Entry must have asset_id or playlist_id, not both")
+        if new_asset and new_asset != entry.asset_id:
+            if not await session.get(Asset, new_asset):
+                raise HTTPException(status_code=400, detail="Asset not found")
+        if new_playlist and new_playlist != entry.playlist_id:
+            if not await session.get(Playlist, new_playlist):
+                raise HTTPException(status_code=400, detail="Playlist not found")
         entry.asset_id = new_asset
         entry.playlist_id = new_playlist
         changes["asset_id"] = new_asset
