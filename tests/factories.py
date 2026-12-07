@@ -3,7 +3,8 @@ from datetime import datetime, timezone, timedelta
 from app.auth import generate_token, hash_token, hash_password
 from app.models import (
     Asset, ApiToken, Device, DeviceGroup, DeviceGroupMembership,
-    Layout, LayoutZone, Override, Playlist, PlaylistItem,
+    KeypadWidget, Layout, LayoutZone, LookupEntry, LookupTable,
+    Override, Playlist, PlaylistItem,
     Schedule, Settings, Tag, AssetTag, TriggerFlow, TriggerBranch, User,
 )
 
@@ -165,6 +166,41 @@ async def create_tag(session, name="test-tag", color="#7c83ff") -> Tag:
     session.add(tag)
     await session.flush()
     return tag
+
+
+async def create_lookup_table(session, name="Test Lookup",
+                               code_length=3, **overrides) -> LookupTable:
+    """Create a LookupTable."""
+    table = LookupTable(name=name, code_length=code_length, **overrides)
+    session.add(table)
+    await session.flush()
+    return table
+
+
+async def create_lookup_entry(session, lookup_table_id, code="001",
+                                label=None, asset_id=None,
+                                **overrides) -> LookupEntry:
+    """Create a LookupEntry."""
+    entry = LookupEntry(
+        lookup_table_id=lookup_table_id, code=code,
+        label=label, asset_id=asset_id, **overrides,
+    )
+    session.add(entry)
+    await session.flush()
+    return entry
+
+
+async def create_keypad_widget(session, device_id, name="Test Keypad",
+                                 lookup_table_id=None,
+                                 **overrides) -> KeypadWidget:
+    """Create a KeypadWidget."""
+    widget = KeypadWidget(
+        device_id=device_id, name=name,
+        lookup_table_id=lookup_table_id, **overrides,
+    )
+    session.add(widget)
+    await session.flush()
+    return widget
 
 
 async def create_trigger_flow(session, name="Test Flow",

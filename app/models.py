@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -517,6 +517,91 @@ class AssetTag(Base):
 
     asset: Mapped["Asset"] = relationship(overlaps="asset_tags")
     tag: Mapped["Tag"] = relationship(back_populates="asset_tags")
+
+
+class LookupTable(Base):
+    __tablename__ = "lookup_tables"
+
+    id: Mapped[str] = mapped_column(
+        String(36), primary_key=True, default=lambda: str(uuid.uuid4())
+    )
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    code_length: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
+    tag_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("tags.id", ondelete="SET NULL"), nullable=True
+    )
+    item_template: Mapped[str | None] = mapped_column(Text, nullable=True)  # JSON
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None)
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=lambda: datetime.now(timezone.utc).replace(tzinfo=None),
+        onupdate=lambda: datetime.now(timezone.utc).replace(tzinfo=None),
+    )
+
+    entries: Mapped[list["LookupEntry"]] = relationship(
+        back_populates="lookup_table", cascade="all, delete-orphan"
+    )
+    tag: Mapped["Tag | None"] = relationship()
+
+
+class LookupEntry(Base):
+    __tablename__ = "lookup_entries"
+    __table_args__ = (
+        UniqueConstraint("lookup_table_id", "code", name="uq_lookup_entry_table_code"),
+    )
+
+    id: Mapped[str] = mapped_column(
+        String(36), primary_key=True, default=lambda: str(uuid.uuid4())
+    )
+    lookup_table_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("lookup_tables.id", ondelete="CASCADE"), nullable=False
+    )
+    code: Mapped[str] = mapped_column(String(10), nullable=False)
+    label: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    asset_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("assets.id", ondelete="SET NULL"), nullable=True
+    )
+    playlist_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("playlists.id", ondelete="SET NULL"), nullable=True
+    )
+    is_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None)
+    )
+
+    lookup_table: Mapped["LookupTable"] = relationship(back_populates="entries")
+    asset: Mapped["Asset | None"] = relationship()
+    playlist: Mapped["Playlist | None"] = relationship()
+
+
+class KeypadWidget(Base):
+    __tablename__ = "keypad_widgets"
+
+    id: Mapped[str] = mapped_column(
+        String(36), primary_key=True, default=lambda: str(uuid.uuid4())
+    )
+    device_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("devices.id", ondelete="CASCADE"), nullable=False
+    )
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    lookup_table_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("lookup_tables.id", ondelete="SET NULL"), nullable=True
+    )
+    config: Mapped[str | None] = mapped_column(Text, nullable=True)  # JSON
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None)
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=lambda: datetime.now(timezone.utc).replace(tzinfo=None),
+        onupdate=lambda: datetime.now(timezone.utc).replace(tzinfo=None),
+    )
+
+    device: Mapped["Device"] = relationship()
+    lookup_table: Mapped["LookupTable | None"] = relationship()
 
 
 class PlaylistItem(Base):
