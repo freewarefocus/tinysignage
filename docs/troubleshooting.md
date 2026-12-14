@@ -75,16 +75,10 @@ Expected on first visit when HTTPS is enabled with a self-signed certificate. Cl
 This is intentional. TinySignage is HTTPS-only when `server.https.enabled: true` — there is no HTTP→HTTPS redirect. Use `https://127.0.0.1:8080` instead. To go back to HTTP, edit `config.yaml` and set `server.https.enabled: false`, then restart.
 
 **Player can't connect after enabling HTTPS (cert error in kiosk):**
-The kiosk launcher uses a 3-tier SPKI pinning approach to accept the self-signed cert:
-1. **Tier 1 (co-located):** reads the local cert file and computes its SPKI hash via the `cryptography` library.
-2. **Tier 2 (player-only Pi):** no local cert, so the launcher fetches the remote CMS cert via `openssl s_client` and computes the SPKI hash.
-3. **Tier 3 (fallback):** if both fail, uses `--ignore-certificate-errors` (unreliable on Chromium 128+).
-
-If you see a cert warning in the kiosk browser:
-1. Check which tier is active: `journalctl -u signage-player | grep HTTPS` — look for `Tier 1`, `Tier 2`, or `Tier 3`.
+The kiosk launcher passes `--ignore-certificate-errors --test-type` to Chromium so it accepts the self-signed cert. It also attempts SPKI pinning (via local cert or remote `openssl` fetch) as a diagnostic bonus. If you see a cert warning in the kiosk browser:
+1. Check the launcher log: `journalctl -u signage-player | grep -E "HTTPS|Launching:"` — this shows which cert flags are in use.
 2. Make sure `config.yaml` has the `https://` scheme in `server_url` (the setup wizard writes this automatically, but `--mode player` installs need it set manually).
-3. For player-only Pis, verify `openssl` is installed (`openssl version`) and that the Pi can reach the CMS host.
-4. If the CMS cert is rotated (regenerated or replaced), restart the player service so the launcher re-fetches the new SPKI hash: `sudo systemctl restart signage-player`.
+3. If the CMS cert is rotated (regenerated or replaced), restart the player service: `sudo systemctl restart signage-player`.
 
 **`certs/cert.pem: permission denied`:**
 The private key (`certs/key.pem`) is written with mode `0o600`. If you run the server as a different user than the one that created the cert, either `chown` the files or regenerate them by deleting `certs/` and restarting (TinySignage will recreate them).

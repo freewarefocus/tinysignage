@@ -260,9 +260,9 @@ def _fetch_remote_spki_hash(server_url: str) -> str | None:
     return None
 
 
-# Granular flags that suppress Chromium background services without
-# interfering with --ignore-certificate-errors-spki-list (which --test-type
-# breaks on Chromium 128+).
+# Granular flags that suppress Chromium background services (component
+# updates, domain reliability, phishing detection, crash reporting).
+# Belt-and-suspenders alongside --test-type which does the same broadly.
 _BACKGROUND_SUPPRESS_FLAGS = [
     "--disable-component-update",
     "--disable-domain-reliability",
@@ -275,14 +275,20 @@ _BACKGROUND_SUPPRESS_FLAGS = [
 def _compute_https_kiosk_flags(config: dict, server_url: str) -> list[str]:
     """Return Chromium flags needed to accept a self-signed cert.
 
-    Three-tier approach:
-    1. Local cert file (co-located CMS) → compute SPKI via cryptography lib.
-    2. Remote CMS → fetch cert via openssl CLI and compute SPKI hash.
-    3. Fall back to --ignore-certificate-errors (unreliable on recent Chromium).
+    Always uses ``--ignore-certificate-errors --test-type`` — the proven
+    reliable combination on Pi Chromium.  SPKI pinning is attempted as a
+    diagnostic bonus (logged for troubleshooting) but is not relied upon;
+    ``--ignore-certificate-errors-spki-list`` alone does not work on all
+    Chromium builds.
     """
     parsed = urllib.parse.urlparse(server_url)
     if parsed.scheme.lower() != "https":
         return []
+
+    base_flags = ["--ignore-certificate-errors", "--test-type"] + _BACKGROUND_SUPPRESS_FLAGS
+
+    # Try to also compute SPKI for diagnostic logging and belt-and-suspenders.
+    spki = None
 
     # Tier 1: local cert file (co-located player+CMS)
     https_cfg = (config.get("server", {}) or {}).get("https", {}) or {}
@@ -297,23 +303,24 @@ def _compute_https_kiosk_flags(config: dict, server_url: str) -> list[str]:
             # player-only installs where cryptography isn't available.
             from app.tls import compute_spki_sha256
             spki = compute_spki_sha256(cert_path)
-            print(f"HTTPS: Tier 1 — local cert SPKI: {spki}")
-            return [f"--ignore-certificate-errors-spki-list={spki}"] + _BACKGROUND_SUPPRESS_FLAGS
+            print(f"HTTPS: local cert SPKI: {spki}", flush=True)
         except Exception as e:
-            print(f"HTTPS: Tier 1 skipped — {e}")
+            print(f"HTTPS: local cert skipped — {e}", flush=True)
 
     # Tier 2: fetch cert from remote server using openssl CLI
-    host = parsed.hostname
-    port = parsed.port or 443
-    spki = _fetch_remote_spki_hash(server_url)
-    if spki:
-        print(f"HTTPS: Tier 2 — remote SPKI: {spki} (from {host}:{port})")
-        return [f"--ignore-certificate-errors-spki-list={spki}"] + _BACKGROUND_SUPPRESS_FLAGS
+    if not spki:
+        host = parsed.hostname
+        port = parsed.port or 443
+        spki = _fetch_remote_spki_hash(server_url)
+        if spki:
+            print(f"HTTPS: remote SPKI: {spki} (from {host}:{port})", flush=True)
+        else:
+            print(f"HTTPS: could not fetch SPKI from {host}:{port}", flush=True)
 
-    print(f"HTTPS: Tier 2 failed — could not fetch SPKI from {host}:{port}")
-    # Tier 3: blanket ignore (last resort — unreliable on recent Chromium)
-    print("HTTPS: Tier 3 — blanket --ignore-certificate-errors (last resort)")
-    return ["--ignore-certificate-errors", "--test-type"]
+    if spki:
+        base_flags.append(f"--ignore-certificate-errors-spki-list={spki}")
+
+    return base_flags
 
 
 
@@ -388,7 +395,11 @@ def launch(config_path: str | None = None):
     args.append(f"--user-data-dir={BROWSER_PROFILE_DIR}")
     args.append(url)
 
-    print(f"Launching: {' '.join(args)}")
+    print(f"Launching: {' '.join(args)}", flush=True)
+    # Flush all buffered output before execvp replaces the process —
+    # otherwise Python's stdout buffer is discarded and journal logs vanish.
+    sys.stdout.flush()
+    sys.stderr.flush()
 
     if platform.system() == "Linux":
         # Replace this process with the browser — lets systemd
