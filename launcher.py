@@ -217,6 +217,9 @@ def _fetch_remote_spki_hash(server_url: str) -> str | None:
             timeout=10,
         )
         if not p1.stdout:
+            stderr = (p1.stderr or b"").decode("utf-8", errors="replace")[:200]
+            if stderr:
+                print(f"WARN: openssl s_client stderr: {stderr}")
             return None
 
         # Step 2: extract the public key in PEM format
@@ -227,6 +230,9 @@ def _fetch_remote_spki_hash(server_url: str) -> str | None:
             timeout=5,
         )
         if p2.returncode != 0 or not p2.stdout:
+            stderr = (p2.stderr or b"").decode("utf-8", errors="replace")[:200]
+            if stderr:
+                print(f"WARN: openssl x509 stderr: {stderr}")
             return None
 
         # Step 3: convert PEM public key to DER
@@ -237,6 +243,9 @@ def _fetch_remote_spki_hash(server_url: str) -> str | None:
             timeout=5,
         )
         if p3.returncode != 0 or not p3.stdout:
+            stderr = (p3.stderr or b"").decode("utf-8", errors="replace")[:200]
+            if stderr:
+                print(f"WARN: openssl pkey stderr: {stderr}")
             return None
 
         # Step 4: SHA-256 + base64
@@ -249,6 +258,18 @@ def _fetch_remote_spki_hash(server_url: str) -> str | None:
     except Exception as e:
         print(f"WARN: could not fetch SPKI hash from {host}:{port}: {e}")
     return None
+
+
+# Granular flags that suppress Chromium background services without
+# interfering with --ignore-certificate-errors-spki-list (which --test-type
+# breaks on Chromium 128+).
+_BACKGROUND_SUPPRESS_FLAGS = [
+    "--disable-component-update",
+    "--disable-domain-reliability",
+    "--disable-client-side-phishing-detection",
+    "--disable-breakpad",
+    "--metrics-recording-only",
+]
 
 
 def _compute_https_kiosk_flags(config: dict, server_url: str) -> list[str]:
@@ -276,18 +297,22 @@ def _compute_https_kiosk_flags(config: dict, server_url: str) -> list[str]:
             # player-only installs where cryptography isn't available.
             from app.tls import compute_spki_sha256
             spki = compute_spki_sha256(cert_path)
-            return [f"--ignore-certificate-errors-spki-list={spki}", "--test-type"]
+            print(f"HTTPS: Tier 1 — local cert SPKI: {spki}")
+            return [f"--ignore-certificate-errors-spki-list={spki}"] + _BACKGROUND_SUPPRESS_FLAGS
         except Exception as e:
-            print(f"WARN: could not compute SPKI hash for {cert_path}: {e}")
+            print(f"HTTPS: Tier 1 skipped — {e}")
 
     # Tier 2: fetch cert from remote server using openssl CLI
+    host = parsed.hostname
+    port = parsed.port or 443
     spki = _fetch_remote_spki_hash(server_url)
     if spki:
-        print(f"Remote SPKI hash: {spki}")
-        return [f"--ignore-certificate-errors-spki-list={spki}", "--test-type"]
+        print(f"HTTPS: Tier 2 — remote SPKI: {spki} (from {host}:{port})")
+        return [f"--ignore-certificate-errors-spki-list={spki}"] + _BACKGROUND_SUPPRESS_FLAGS
 
+    print(f"HTTPS: Tier 2 failed — could not fetch SPKI from {host}:{port}")
     # Tier 3: blanket ignore (last resort — unreliable on recent Chromium)
-    print("WARN: could not pin server cert, falling back to --ignore-certificate-errors")
+    print("HTTPS: Tier 3 — blanket --ignore-certificate-errors (last resort)")
     return ["--ignore-certificate-errors", "--test-type"]
 
 
