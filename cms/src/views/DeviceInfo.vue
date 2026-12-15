@@ -84,8 +84,43 @@
           </div>
         </div>
 
-        <!-- Playlist assignment -->
+        <!-- Device Mode Toggle -->
         <div class="detail-section">
+          <label>Device Mode</label>
+          <div class="mode-toggle">
+            <button
+              class="mode-btn"
+              :class="{ active: detailMode === 'playlist' }"
+              @click="setMode('playlist')"
+            >
+              <i class="pi pi-list"></i> Playlist
+            </button>
+            <button
+              class="mode-btn"
+              :class="{ active: detailMode === 'webapp' }"
+              @click="setMode('webapp')"
+            >
+              <i class="pi pi-globe"></i> Web App
+            </button>
+          </div>
+          <p v-if="detailMode === 'webapp'" class="mode-hint">
+            Loads a web app full-screen instead of a playlist. Upload a ZIP containing an index.html in Media Library.
+          </p>
+        </div>
+
+        <!-- Webapp picker (only in webapp mode) -->
+        <div v-if="detailMode === 'webapp'" class="detail-section">
+          <label>Assigned Web App</label>
+          <select v-model="detailWebappAssetId" @change="assignWebapp" class="select-input full">
+            <option value="">None</option>
+            <option v-for="wa in webappAssets" :key="wa.id" :value="wa.id">
+              {{ wa.name }}
+            </option>
+          </select>
+        </div>
+
+        <!-- Playlist assignment (only in playlist mode) -->
+        <div v-if="detailMode === 'playlist'" class="detail-section">
           <label>Assigned Playlist</label>
           <select v-model="detailPlaylistId" @change="assignPlaylist" class="select-input full">
             <option value="">None</option>
@@ -95,8 +130,8 @@
           </select>
         </div>
 
-        <!-- Layout assignment -->
-        <div class="detail-section">
+        <!-- Layout assignment (only in playlist mode) -->
+        <div v-if="detailMode === 'playlist'" class="detail-section">
           <label>Layout (Split-Screen)</label>
           <select v-model="detailLayoutId" @change="assignLayout" class="select-input full">
             <option value="">None (single zone)</option>
@@ -313,7 +348,11 @@
           </div>
         </div>
         <div class="card-body">
-          <div class="card-field">
+          <div class="card-field" v-if="d.mode === 'webapp'">
+            <i class="pi pi-globe"></i>
+            <span class="webapp-card-badge">Web App{{ webappName(d.webapp_asset_id) ? ': ' + webappName(d.webapp_asset_id) : '' }}</span>
+          </div>
+          <div class="card-field" v-else>
             <i class="pi pi-list"></i>
             <span>{{ playlistName(d.playlist_id) }}</span>
           </div>
@@ -392,6 +431,9 @@ const nameInput = ref('')
 const nameEditInput = ref(null)
 const detailPlaylistId = ref('')
 const detailLayoutId = ref('')
+const detailMode = ref('playlist')
+const detailWebappAssetId = ref('')
+const webappAssets = ref([])
 const deviceHealth = ref(null)
 const deleteTarget = ref(null)
 const rejectTarget = ref(null)
@@ -421,6 +463,12 @@ function layoutName(layoutId) {
   if (!layoutId) return null
   const l = layouts.value.find(l => l.id === layoutId)
   return l ? l.name : 'Unknown'
+}
+
+function webappName(assetId) {
+  if (!assetId) return null
+  const wa = webappAssets.value.find(a => a.id === assetId)
+  return wa ? wa.name : null
 }
 
 function signalColor(signalName) {
@@ -455,12 +503,22 @@ async function loadLayouts() {
   layouts.value = await api.get('/layouts')
 }
 
+async function loadWebappAssets() {
+  try {
+    const all = await api.get('/assets')
+    webappAssets.value = all.filter(a => a.asset_type === 'webapp')
+  } catch (err) { console.warn('[DeviceInfo] Webapp assets load failed:', err) }
+}
+
 async function openDevice(d) {
   selectedDevice.value = d
   detailPlaylistId.value = d.playlist_id || ''
   detailLayoutId.value = d.layout_id || ''
+  detailMode.value = d.mode || 'playlist'
+  detailWebappAssetId.value = d.webapp_asset_id || ''
   deviceHealth.value = null
   editingName.value = false
+  loadWebappAssets()
   // Use cached health data
   deviceHealth.value = healthMap.value[d.id] || null
   // Also refresh from server
@@ -621,8 +679,34 @@ async function assignLayout() {
   await loadDevices()
 }
 
+async function setMode(mode) {
+  if (mode === detailMode.value) return
+  detailMode.value = mode
+  const patch = { mode }
+  if (mode === 'playlist') {
+    patch.webapp_asset_id = null
+    detailWebappAssetId.value = ''
+  }
+  // For webapp mode, don't patch yet if no asset selected — just toggle the UI
+  if (mode === 'webapp' && !detailWebappAssetId.value) return
+  const updated = await api.patch(`/devices/${selectedDevice.value.id}`, patch)
+  selectedDevice.value = updated
+  await loadDevices()
+}
+
+async function assignWebapp() {
+  const assetId = detailWebappAssetId.value || null
+  if (!assetId) return
+  const updated = await api.patch(`/devices/${selectedDevice.value.id}`, {
+    mode: 'webapp',
+    webapp_asset_id: assetId,
+  })
+  selectedDevice.value = updated
+  await loadDevices()
+}
+
 onMounted(async () => {
-  await Promise.all([loadDevices(), loadPlaylists(), loadLayouts(), loadHealthDashboard()])
+  await Promise.all([loadDevices(), loadPlaylists(), loadLayouts(), loadHealthDashboard(), loadWebappAssets()])
   // Auto-refresh every 30 seconds
   refreshInterval = setInterval(() => {
     loadDevices()
@@ -1226,5 +1310,45 @@ h3 { color: var(--text-primary); margin-bottom: 0.5rem; }
 .setup-hint {
   font-size: 0.8rem;
   color: var(--text-faint);
+}
+
+/* Device mode toggle */
+.mode-toggle {
+  display: flex;
+  gap: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.mode-btn {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  background: var(--bg-page);
+  color: var(--text-muted);
+  border: none;
+  padding: 0.5rem 0.75rem;
+  font-size: 0.85rem;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+
+.mode-btn + .mode-btn { border-left: 1px solid var(--border-strong); }
+.mode-btn:hover { background: var(--border); }
+.mode-btn.active { background: var(--accent); color: #fff; }
+
+.mode-hint {
+  font-size: 0.75rem;
+  color: var(--text-faint);
+  margin-top: 0.4rem;
+  margin-bottom: 0;
+  line-height: 1.4;
+}
+
+.webapp-card-badge {
+  color: #42a5f5;
 }
 </style>

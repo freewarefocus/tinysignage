@@ -14,7 +14,10 @@
         <button v-if="asset.asset_type === 'html'" @click.stop="$emit('edit-html', asset)" title="Edit custom slide">
           <i class="pi pi-pencil"></i>
         </button>
-        <button v-if="asset.asset_type !== 'html'" @click.stop="$emit('replace', asset)" title="Replace file">
+        <button v-if="asset.asset_type === 'webapp'" @click.stop="$emit('replace', asset)" title="Replace ZIP">
+          <i class="pi pi-refresh"></i>
+        </button>
+        <button v-if="asset.asset_type !== 'html' && asset.asset_type !== 'webapp'" @click.stop="$emit('replace', asset)" title="Replace file">
           <i class="pi pi-refresh"></i>
         </button>
         <button @click.stop="$emit('duplicate', asset)" title="Duplicate">
@@ -42,8 +45,9 @@
         {{ asset.name }}
       </div>
       <div class="meta">
-        <span class="type-badge" :class="{ 'type-html': asset.asset_type === 'html' }">{{ asset.asset_type }}</span>
-        <span v-if="asset.duration">{{ asset.duration }}s</span>
+        <span class="type-badge" :class="{ 'type-html': asset.asset_type === 'html', 'type-webapp': asset.asset_type === 'webapp' }">{{ asset.asset_type }}</span>
+        <span v-if="asset.asset_type === 'webapp' && asset.webapp_manifest">{{ asset.webapp_manifest.length }} files</span>
+        <span v-else-if="asset.duration">{{ asset.duration }}s</span>
         <span v-else-if="asset.asset_type === 'video'">auto</span>
       </div>
       <!-- Tags row -->
@@ -100,6 +104,7 @@ const typeIcon = computed(() => {
     case 'video': return 'pi pi-video'
     case 'url': return 'pi pi-globe'
     case 'html': return 'pi pi-code'
+    case 'webapp': return 'pi pi-globe'
     default: return 'pi pi-image'
   }
 })
@@ -266,6 +271,11 @@ async function removeTag(tag) {
 .type-badge.type-html {
   background: #1a3a2a;
   color: #4caf50;
+}
+
+.type-badge.type-webapp {
+  background: #1a2a3a;
+  color: #42a5f5;
 }
 
 /* Tags */

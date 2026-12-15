@@ -157,6 +157,12 @@
     let pendingHash = '';
     let pendingSettings = {};
 
+    // --- Web app mode state ---
+    let webappMode = false;
+    let webappData = null;
+    let webappHash = '';
+    let webappMessageHandler = null;
+
     // --- Multi-zone state ---
     let activeZones = [];             // Array of zone playback controllers
     let zonesActive = false;          // Whether we're in multi-zone mode
@@ -437,13 +443,30 @@
         // One-time cleanup: remove stale trigger-state key from older builds
         localStorage.removeItem('tinysignage_trigger_state');
         loadCachedPlaylist();
+
+        // Check for cached webapp mode
+        const cachedMode = localStorage.getItem('tinysignage_mode');
+        if (cachedMode === 'webapp') {
+            try {
+                const cachedWebapp = localStorage.getItem('tinysignage_webapp');
+                if (cachedWebapp) {
+                    const data = JSON.parse(cachedWebapp);
+                    webappData = data.webapp;
+                    webappHash = data.hash || '';
+                    showWebapp(webappData);
+                }
+            } catch (e) {
+                PlayerLog.warn('Failed to load cached webapp: ' + e);
+            }
+        }
+
         poll();
         schedulePoll();
         scheduleHeartbeat();
         scheduleCapabilityReport();
         startHealthMonitor();
 
-        if (playlist.length > 0) {
+        if (!webappMode && playlist.length > 0) {
             currentIndex = 0;
             playCurrentAsset();
         }
@@ -572,6 +595,11 @@
                     playlistHash = data.hash;
                     cachePlaylist(data);
                     teardownZones();
+                    // Hide webapp during override
+                    if (webappMode) {
+                        document.getElementById('webapp-container').classList.add('hidden');
+                        notifyWebappOverride('override-start');
+                    }
                     return;
                 }
                 activeOverride = data.override;
@@ -581,11 +609,45 @@
                 activeOverride = null;
                 if (overrideExpiryTimer) { clearTimeout(overrideExpiryTimer); overrideExpiryTimer = null; }
                 hideEmergencyMessage();
-                if (playlist.length > 0) {
+                // Restore webapp if in webapp mode
+                if (webappMode) {
+                    document.getElementById('webapp-container').classList.remove('hidden');
+                    notifyWebappOverride('override-end');
+                } else if (playlist.length > 0) {
                     playCurrentAsset();
                 } else {
                     showSplash();
                 }
+            }
+
+            // --- Web app mode handling ---
+            if (data.mode === 'webapp' && data.webapp) {
+                if (data.hash !== webappHash) {
+                    PlayerLog.info('Webapp updated: ' + data.hash);
+                    webappHash = data.hash;
+                    webappData = data.webapp;
+                    // Cache webapp files via SW
+                    cacheWebappInSW(data.webapp.files || []);
+                    // Store in localStorage for offline
+                    localStorage.setItem('tinysignage_mode', 'webapp');
+                    localStorage.setItem('tinysignage_webapp', JSON.stringify(data));
+                    // Tear down playlist if needed
+                    if (!webappMode) {
+                        cancelPlayback();
+                        teardownZones();
+                        teardownTriggerEngine();
+                    }
+                    showWebapp(data.webapp);
+                }
+                return;
+            } else if (webappMode) {
+                // Server returned playlist mode — exit webapp
+                PlayerLog.info('Exiting webapp mode, resuming playlist');
+                hideWebapp();
+                localStorage.removeItem('tinysignage_mode');
+                localStorage.removeItem('tinysignage_webapp');
+                webappHash = '';
+                webappData = null;
             }
 
             if (data.hash !== playlistHash) {
@@ -669,6 +731,102 @@
         if (s.transition_type) {
             currentTransitionType = s.transition_type;
         }
+    }
+
+    // ===================================================================
+    // WEB APP MODE
+    // ===================================================================
+
+    function cacheWebappInSW(fileUrls) {
+        if (!navigator.serviceWorker || !navigator.serviceWorker.controller) return;
+        if (!fileUrls || fileUrls.length === 0) return;
+        navigator.serviceWorker.controller.postMessage({ type: 'CACHE_MEDIA', urls: fileUrls });
+        navigator.serviceWorker.controller.postMessage({ type: 'CLEANUP_MEDIA', urls: fileUrls });
+    }
+
+    function showWebapp(webapp) {
+        if (!webapp || !webapp.entry_url) return;
+        webappMode = true;
+
+        // Hide playlist layers
+        const layerA = document.getElementById('layer-a');
+        const layerB = document.getElementById('layer-b');
+        layerA.classList.remove('active');
+        layerB.classList.remove('active');
+        layerA.style.display = 'none';
+        layerB.style.display = 'none';
+        cancelPlayback();
+        teardownZones();
+        hideSplash();
+
+        // Load webapp in iframe
+        const container = document.getElementById('webapp-container');
+        const frame = document.getElementById('webapp-frame');
+        frame.src = baseUrl + webapp.entry_url;
+        container.classList.remove('hidden');
+
+        setupWebappMessaging();
+        PlayerLog.info('Webapp loaded: ' + webapp.name);
+    }
+
+    function hideWebapp() {
+        webappMode = false;
+        const container = document.getElementById('webapp-container');
+        const frame = document.getElementById('webapp-frame');
+        container.classList.add('hidden');
+        frame.src = 'about:blank';
+
+        teardownWebappMessaging();
+
+        // Restore single-mode layers
+        const layerA = document.getElementById('layer-a');
+        const layerB = document.getElementById('layer-b');
+        layerA.style.display = '';
+        layerB.style.display = '';
+
+        if (playlist.length > 0) {
+            currentIndex = 0;
+            playCurrentAsset();
+        } else {
+            showSplash();
+        }
+    }
+
+    function setupWebappMessaging() {
+        teardownWebappMessaging();
+        webappMessageHandler = function (event) {
+            if (!event.data || event.data.type !== 'tinysignage') return;
+            switch (event.data.action) {
+                case 'activity':
+                    // Reset any idle timer (future feature hook)
+                    break;
+                case 'reload':
+                    PlayerLog.info('Webapp requested reload');
+                    var frame = document.getElementById('webapp-frame');
+                    if (frame && webappData) frame.src = baseUrl + webappData.entry_url;
+                    break;
+                case 'log':
+                    if (event.data.message) PlayerLog.info('Webapp: ' + event.data.message);
+                    break;
+            }
+        };
+        window.addEventListener('message', webappMessageHandler);
+    }
+
+    function teardownWebappMessaging() {
+        if (webappMessageHandler) {
+            window.removeEventListener('message', webappMessageHandler);
+            webappMessageHandler = null;
+        }
+    }
+
+    function notifyWebappOverride(action) {
+        try {
+            var frame = document.getElementById('webapp-frame');
+            if (frame && frame.contentWindow) {
+                frame.contentWindow.postMessage({ type: 'tinysignage', action: action }, '*');
+            }
+        } catch (e) { /* cross-origin — ok */ }
     }
 
     // ===================================================================

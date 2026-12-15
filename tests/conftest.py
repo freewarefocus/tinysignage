@@ -64,6 +64,8 @@ def media_dir(tmp_path, monkeypatch):
     import app.api.assets as assets_mod
     thumbs = tmp_path / "thumbs"
     thumbs.mkdir()
+    webapps = tmp_path / "webapps"
+    webapps.mkdir()
     monkeypatch.setattr(assets_mod, "_media_dir", tmp_path)
     monkeypatch.setattr(assets_mod, "_thumbs_dir", thumbs)
     return tmp_path

@@ -10,7 +10,7 @@
     <input
       ref="fileInput"
       type="file"
-      accept="image/*,video/mp4,video/webm"
+      accept="image/*,video/mp4,video/webm,.zip"
       multiple
       hidden
       @change="onFileSelect"
@@ -18,7 +18,7 @@
     <div class="upload-content">
       <i class="pi pi-cloud-upload"></i>
       <p>Drop files here or click to browse</p>
-      <span class="hint">Images and videos (MP4, WebM)</span>
+      <span class="hint">Images, videos (MP4, WebM), or web app ZIPs</span>
     </div>
     <div v-if="uploads.length" class="upload-list">
       <div v-for="u in uploads" :key="u.name" class="upload-item">
@@ -62,6 +62,9 @@ async function uploadFiles(files) {
     const formData = new FormData()
     formData.append('file', file)
     formData.append('name', file.name)
+    if (file.name.toLowerCase().endsWith('.zip')) {
+      formData.append('asset_type', 'webapp')
+    }
 
     try {
       const xhr = new XMLHttpRequest()

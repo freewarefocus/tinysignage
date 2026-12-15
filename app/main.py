@@ -69,6 +69,7 @@ _player_html = Path("app/static/player.html")
 async def lifespan(app: FastAPI):
     _media_dir.mkdir(parents=True, exist_ok=True)
     (_media_dir / "thumbs").mkdir(parents=True, exist_ok=True)
+    (_media_dir / "webapps").mkdir(parents=True, exist_ok=True)
     await init_db()
     scheduler.start()
     watchdog.start()

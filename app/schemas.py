@@ -21,6 +21,7 @@ class AssetOut(BaseModel):
     file_size: int | None = None
     thumbnail_path: str | None = None
     content_hash: str | None = None
+    webapp_manifest: str | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
@@ -88,6 +89,8 @@ class DeviceOut(BaseModel):
     last_seen: datetime | None = None
     ip_address: str | None = None
     status: str
+    mode: str = "playlist"
+    webapp_asset_id: str | None = None
     player_type: str | None = None
     resolution_detected: str | None = None
     ram_mb: int | None = None
@@ -102,6 +105,8 @@ class DeviceOut(BaseModel):
 class DeviceUpdate(BaseModel):
     name: str | None = None
     playlist_id: str | None = None
+    mode: str | None = None
+    webapp_asset_id: str | None = None
 
 
 # --- Settings ---

@@ -23,7 +23,7 @@ from app.auth import (
     require_viewer,
 )
 from app.database import get_session
-from app.models import ApiToken, Asset, AssetTag, Device, DeviceGroupMembership, Layout, LayoutZone, Override, Playlist, PlaylistItem, Schedule, Settings, TriggerBranch, TriggerFlow
+from app.models import ApiToken, Asset, AssetTag, Device, DeviceGroupMembership, Layout, LayoutZone, Override, Playlist, PlaylistItem, Schedule, Settings, Tag, TriggerBranch, TriggerFlow
 
 _config_path = Path("config.yaml")
 
@@ -159,7 +159,27 @@ async def update_device(
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
 
-    allowed = {"name", "playlist_id", "layout_id"}
+    allowed = {"name", "playlist_id", "layout_id", "mode", "webapp_asset_id"}
+
+    # Validate mode
+    if "mode" in body:
+        if body["mode"] not in ("playlist", "webapp"):
+            raise HTTPException(status_code=400, detail="mode must be 'playlist' or 'webapp'")
+
+    # Validate webapp_asset_id references a webapp asset
+    if "webapp_asset_id" in body and body["webapp_asset_id"]:
+        asset = await session.get(Asset, body["webapp_asset_id"])
+        if not asset:
+            raise HTTPException(status_code=404, detail="Web app asset not found")
+        if asset.asset_type != "webapp":
+            raise HTTPException(status_code=400, detail="Asset is not a web app")
+
+    # Validate mode=webapp requires webapp_asset_id
+    new_mode = body.get("mode", device.mode)
+    new_webapp_id = body.get("webapp_asset_id", device.webapp_asset_id)
+    if new_mode == "webapp" and not new_webapp_id:
+        raise HTTPException(status_code=400, detail="webapp mode requires a webapp_asset_id")
+
     for key, value in body.items():
         if key in allowed:
             setattr(device, key, value)
@@ -386,6 +406,33 @@ async def get_device_playlist(
                         "expires_at": active_override.expires_at.isoformat() if active_override.expires_at else None,
                     },
                 }
+
+    # --- Web app mode: bypass playlist system entirely ---
+    if device.mode == "webapp" and device.webapp_asset_id:
+        webapp_asset = await session.get(Asset, device.webapp_asset_id)
+        if webapp_asset and webapp_asset.asset_type == "webapp":
+            manifest = []
+            if webapp_asset.webapp_manifest:
+                try:
+                    manifest = json.loads(webapp_asset.webapp_manifest)
+                except (json.JSONDecodeError, TypeError):
+                    manifest = []
+            files = [f"/media/webapps/{webapp_asset.id}/{f}" for f in manifest]
+            return {
+                "mode": "webapp",
+                "hash": f"webapp-{webapp_asset.id}-{webapp_asset.content_hash or ''}",
+                "webapp": {
+                    "asset_id": webapp_asset.id,
+                    "name": webapp_asset.name,
+                    "entry_url": f"/media/webapps/{webapp_asset.id}/index.html",
+                    "content_hash": webapp_asset.content_hash,
+                    "files": files,
+                },
+                "settings": await _get_default_settings(session),
+                "device_name": device.name,
+                "player_ip": _player_ip(request),
+            }
+        # Webapp asset missing/deleted — fall through to playlist mode gracefully
 
     # --- Normal flow: evaluate schedules, then device default ---
     effective_playlist_id, transition_playlist_id = await evaluate_schedule_for_device(device_id, session)
@@ -763,6 +810,8 @@ def _device_to_dict(device: Device) -> dict:
         "name": device.name,
         "playlist_id": device.playlist_id,
         "layout_id": device.layout_id,
+        "mode": device.mode,
+        "webapp_asset_id": device.webapp_asset_id,
         "last_seen": device.last_seen.isoformat() if device.last_seen else None,
         "ip_address": device.ip_address,
         "status": device.status,

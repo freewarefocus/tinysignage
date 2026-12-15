@@ -1,6 +1,8 @@
 import hashlib
 import json
+import shutil
 import uuid
+import zipfile
 from datetime import datetime
 from pathlib import Path
 
@@ -18,6 +20,15 @@ from app.models import ApiToken, Asset, AssetTag, Playlist, PlaylistItem, Settin
 
 MAX_HTML_SIZE = 65536  # 64 KB
 BULK_MAX_FILES = 50  # Max files per bulk upload request
+WEBAPP_MAX_FILES = 1000
+WEBAPP_MAX_SIZE = 500 * 1024 * 1024  # 500 MB extracted
+WEBAPP_ALLOWED_EXTS = {
+    ".html", ".htm", ".css", ".js", ".mjs", ".json", ".svg",
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp",
+    ".woff", ".woff2", ".ttf", ".eot", ".otf",
+    ".mp3", ".ogg", ".wav", ".mp4", ".webm",
+    ".txt", ".xml", ".map", ".webmanifest",
+}
 
 # Map MIME types to safe file extensions — prevents storing files with
 # a spoofed extension (e.g. Content-Type image/png + filename evil.html).
@@ -42,6 +53,74 @@ _media_dir = Path(_config["storage"]["media_dir"])
 _thumbs_dir = _media_dir / "thumbs"
 
 router = APIRouter()
+
+
+def _extract_webapp(zip_path: Path, asset_id: str) -> list[str]:
+    """Extract a webapp ZIP to media/webapps/{asset_id}/, return manifest of relative paths."""
+    target_dir = _media_dir / "webapps" / asset_id
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        entries = zf.namelist()
+        if len(entries) > WEBAPP_MAX_FILES:
+            raise HTTPException(status_code=400, detail=f"ZIP contains too many files (max {WEBAPP_MAX_FILES})")
+
+        total_size = sum(info.file_size for info in zf.infolist() if not info.is_dir())
+        if total_size > WEBAPP_MAX_SIZE:
+            raise HTTPException(status_code=400, detail="Extracted size exceeds 500 MB limit")
+
+        # Check for index.html at root or one level deep
+        has_root_index = "index.html" in entries
+        prefix = ""
+        if not has_root_index:
+            # Look one level deep
+            for entry in entries:
+                parts = entry.split("/")
+                if len(parts) == 2 and parts[1] == "index.html":
+                    prefix = parts[0] + "/"
+                    break
+            if not prefix:
+                raise HTTPException(status_code=400, detail="ZIP must contain index.html at root or one level deep")
+
+        manifest = []
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+
+            name = info.filename
+            # Strip prefix if index.html was nested
+            rel_name = name[len(prefix):] if prefix and name.startswith(prefix) else name
+            if not rel_name:
+                continue
+
+            # Security: reject path traversal and absolute paths
+            if ".." in rel_name or rel_name.startswith("/") or rel_name.startswith("\\"):
+                raise HTTPException(status_code=400, detail=f"Invalid path in ZIP: {name}")
+
+            # Extension whitelist
+            ext = Path(rel_name).suffix.lower()
+            if ext and ext not in WEBAPP_ALLOWED_EXTS:
+                continue  # Skip disallowed extensions silently
+
+            dest = target_dir / rel_name
+            # ZipSlip prevention: ensure resolved path is within target_dir
+            try:
+                dest.resolve().relative_to(target_dir.resolve())
+            except ValueError:
+                raise HTTPException(status_code=400, detail=f"Path traversal detected: {name}")
+
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info) as src, open(dest, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+
+            manifest.append(rel_name)
+
+    if "index.html" not in manifest:
+        # Cleanup on failure
+        shutil.rmtree(target_dir, ignore_errors=True)
+        raise HTTPException(status_code=400, detail="ZIP must contain index.html")
+
+    return manifest
 
 
 async def _process_single_upload(file: UploadFile) -> Asset:
@@ -173,6 +252,62 @@ async def create_asset(
             content_hash=content_hash,
             design_source=design_source,
         )
+
+    elif asset_type == "webapp" and file and file.filename:
+        # Web app ZIP upload
+        fname = file.filename or ""
+        if not fname.lower().endswith(".zip"):
+            raise HTTPException(status_code=400, detail="Web app must be a ZIP file")
+
+        asset_id = str(uuid.uuid4())
+        zip_filename = f"{asset_id}.zip"
+        zip_path = _media_dir / zip_filename
+
+        file_size = 0
+        try:
+            with open(zip_path, "wb") as f:
+                while chunk := await file.read(1024 * 1024):
+                    f.write(chunk)
+                    file_size += len(chunk)
+        except Exception:
+            zip_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=500, detail="File upload failed")
+
+        if not zipfile.is_zipfile(zip_path):
+            zip_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail="File is not a valid ZIP archive")
+
+        try:
+            manifest = _extract_webapp(zip_path, asset_id)
+        except HTTPException:
+            zip_path.unlink(missing_ok=True)
+            shutil.rmtree(_media_dir / "webapps" / asset_id, ignore_errors=True)
+            raise
+
+        content_hash = compute_content_hash(zip_path)
+        asset = Asset(
+            id=asset_id,
+            name=name or fname.rsplit(".", 1)[0],
+            asset_type="webapp",
+            uri=f"webapps/{asset_id}/index.html",
+            duration=0,
+            play_order=next_order,
+            mimetype="application/zip",
+            file_size=file_size,
+            content_hash=content_hash,
+            webapp_manifest=json.dumps(manifest),
+        )
+
+        session.add(asset)
+        await session.flush()
+
+        # Skip auto-add to default playlist for webapp assets
+        await audit(session, action="create", entity_type="asset", entity_id=asset.id,
+                    details={"name": asset.name, "type": "webapp", "files": len(manifest)},
+                    token=_admin, request=request)
+        await session.commit()
+        await session.refresh(asset)
+        return _asset_to_dict(asset)
 
     elif file and file.filename:
         # File upload — streaming write for large video files
@@ -392,6 +527,53 @@ async def replace_asset(
     asset = await session.get(Asset, asset_id)
     if not asset:
         raise HTTPException(status_code=404, detail="Asset not found")
+
+    # Webapp replacement: accept new ZIP, re-extract
+    if asset.asset_type == "webapp":
+        fname = file.filename or ""
+        if not fname.lower().endswith(".zip"):
+            raise HTTPException(status_code=400, detail="Web app must be a ZIP file")
+
+        zip_path = _media_dir / f"{asset.id}.zip"
+        old_zip = _media_dir / f"{asset.id}.zip"
+        old_zip.unlink(missing_ok=True)
+
+        file_size = 0
+        try:
+            with open(zip_path, "wb") as f:
+                while chunk := await file.read(1024 * 1024):
+                    f.write(chunk)
+                    file_size += len(chunk)
+        except Exception:
+            zip_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=500, detail="File upload failed")
+
+        if not zipfile.is_zipfile(zip_path):
+            zip_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail="File is not a valid ZIP archive")
+
+        # Remove old extracted files and re-extract
+        webapp_dir = _media_dir / "webapps" / asset.id
+        shutil.rmtree(webapp_dir, ignore_errors=True)
+
+        try:
+            manifest = _extract_webapp(zip_path, asset.id)
+        except HTTPException:
+            zip_path.unlink(missing_ok=True)
+            shutil.rmtree(webapp_dir, ignore_errors=True)
+            raise
+
+        asset.file_size = file_size
+        asset.content_hash = compute_content_hash(zip_path)
+        asset.webapp_manifest = json.dumps(manifest)
+
+        await audit(session, action="replace", entity_type="asset", entity_id=asset_id,
+                    details={"name": asset.name, "new_file": fname, "files": len(manifest)},
+                    token=_admin, request=request)
+        await session.commit()
+        await session.refresh(asset)
+        return _asset_to_dict(asset)
+
     if asset.asset_type in ("url", "html"):
         raise HTTPException(status_code=400, detail="Cannot replace a URL or HTML asset file")
 
@@ -466,13 +648,36 @@ async def duplicate_asset(
 
     if asset.asset_type == "url":
         new_asset.uri = asset.uri
+    elif asset.asset_type == "webapp":
+        # Copy ZIP and re-extract to new asset ID dir
+        src_zip = _media_dir / f"{asset.id}.zip"
+        dst_zip = _media_dir / f"{new_asset_id}.zip"
+        if src_zip.exists():
+            shutil.copy2(src_zip, dst_zip)
+            manifest = _extract_webapp(dst_zip, new_asset_id)
+            new_asset.uri = f"webapps/{new_asset_id}/index.html"
+            new_asset.file_size = dst_zip.stat().st_size
+            new_asset.content_hash = compute_content_hash(dst_zip)
+            new_asset.webapp_manifest = json.dumps(manifest)
+        else:
+            new_asset.uri = asset.uri
+
+        session.add(new_asset)
+        await session.flush()
+
+        # Skip auto-add to default playlist for webapp assets
+        await audit(session, action="duplicate", entity_type="asset", entity_id=new_asset.id,
+                    details={"name": new_asset.name, "source_id": asset_id},
+                    token=_admin, request=request)
+        await session.commit()
+        await session.refresh(new_asset)
+        return _asset_to_dict(new_asset)
     elif asset.asset_type == "html":
         # Copy the HTML file
         src_path = _media_dir / asset.uri
         new_filename = f"{new_asset_id}.html"
         dst_path = _media_dir / new_filename
         if src_path.exists():
-            import shutil
             shutil.copy2(src_path, dst_path)
             new_asset.uri = new_filename
             new_asset.file_size = dst_path.stat().st_size
@@ -486,7 +691,6 @@ async def duplicate_asset(
             suffix = src_path.suffix
             new_filename = f"{uuid.uuid4()}{suffix}"
             dst_path = _media_dir / new_filename
-            import shutil
             shutil.copy2(src_path, dst_path)
             new_asset.uri = new_filename
             new_asset.file_size = dst_path.stat().st_size
@@ -538,7 +742,13 @@ async def delete_asset(
 
     asset_name = asset.name
     # Delete file if not a URL asset
-    if asset.asset_type != "url":
+    if asset.asset_type == "webapp":
+        # Clean up extracted dir and ZIP
+        webapp_dir = _media_dir / "webapps" / asset.id
+        shutil.rmtree(webapp_dir, ignore_errors=True)
+        zip_path = _media_dir / f"{asset.id}.zip"
+        zip_path.unlink(missing_ok=True)
+    elif asset.asset_type != "url":
         filepath = _media_dir / asset.uri
         filepath.unlink(missing_ok=True)
         # Delete thumbnail
@@ -689,6 +899,7 @@ def _asset_to_dict(asset: Asset, tags: list[dict] | None = None) -> dict:
         "transition_type": asset.transition_type,
         "transition_duration": asset.transition_duration,
         "design_source": design_source,
+        "webapp_manifest": json.loads(asset.webapp_manifest) if asset.webapp_manifest else None,
         "created_at": asset.created_at.isoformat() if asset.created_at else None,
         "updated_at": asset.updated_at.isoformat() if asset.updated_at else None,
         "tags": tags if tags is not None else [],

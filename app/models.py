@@ -40,6 +40,7 @@ class Asset(Base):
     transition_type: Mapped[str | None] = mapped_column(String(20), nullable=True)
     transition_duration: Mapped[float | None] = mapped_column(Float, nullable=True)
     design_source: Mapped[str | None] = mapped_column(Text, nullable=True)  # JSON blob — designer round-trip metadata
+    webapp_manifest: Mapped[str | None] = mapped_column(Text, nullable=True)  # JSON array of extracted file paths
     created_at: Mapped[datetime] = mapped_column(
         DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None)
     )
@@ -158,6 +159,8 @@ class Device(Base):
     js_heap_total_mb: Mapped[int | None] = mapped_column(Integer, nullable=True)
     dom_responsive: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     restart_requested: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    mode: Mapped[str] = mapped_column(String(10), nullable=False, default="playlist", server_default="playlist")
+    webapp_asset_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("assets.id", ondelete="SET NULL"), nullable=True)
     registration_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     registration_expires: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -166,6 +169,7 @@ class Device(Base):
 
     playlist: Mapped["Playlist | None"] = relationship(back_populates="devices")
     layout: Mapped["Layout | None"] = relationship(back_populates="devices")
+    webapp_asset: Mapped["Asset | None"] = relationship(foreign_keys=[webapp_asset_id])
 
 
 class Playlist(Base):
