@@ -23,7 +23,7 @@ from app.auth import (
     require_viewer,
 )
 from app.database import get_session
-from app.models import ApiToken, Asset, AssetTag, Device, DeviceGroupMembership, Layout, LayoutZone, Override, Playlist, PlaylistItem, Schedule, Settings, Tag, TriggerBranch, TriggerFlow
+from app.models import ApiToken, Asset, AssetTag, Device, DeviceGroupMembership, Layout, LayoutZone, Override, Playlist, PlaylistItem, Schedule, Settings, TriggerBranch, TriggerFlow
 
 _config_path = Path("config.yaml")
 

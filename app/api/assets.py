@@ -123,6 +123,40 @@ def _extract_webapp(zip_path: Path, asset_id: str) -> list[str]:
     return manifest
 
 
+async def _upload_and_extract_webapp(file: UploadFile, asset_id: str) -> tuple[Path, int, list[str]]:
+    """Upload a webapp ZIP, validate it, extract, return (zip_path, file_size, manifest).
+
+    Cleans up on any failure. Caller owns the returned zip_path on success.
+    """
+    fname = file.filename or ""
+    if not fname.lower().endswith(".zip"):
+        raise HTTPException(status_code=400, detail="Web app must be a ZIP file")
+
+    zip_path = _media_dir / f"{asset_id}.zip"
+    file_size = 0
+    try:
+        with open(zip_path, "wb") as f:
+            while chunk := await file.read(1024 * 1024):
+                f.write(chunk)
+                file_size += len(chunk)
+    except Exception:
+        zip_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=500, detail="File upload failed")
+
+    if not zipfile.is_zipfile(zip_path):
+        zip_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="File is not a valid ZIP archive")
+
+    try:
+        manifest = _extract_webapp(zip_path, asset_id)
+    except HTTPException:
+        zip_path.unlink(missing_ok=True)
+        shutil.rmtree(_media_dir / "webapps" / asset_id, ignore_errors=True)
+        raise
+
+    return zip_path, file_size, manifest
+
+
 async def _process_single_upload(file: UploadFile) -> Asset:
     """Process a single file upload into an Asset object (not yet added to session).
 
@@ -255,36 +289,10 @@ async def create_asset(
 
     elif asset_type == "webapp" and file and file.filename:
         # Web app ZIP upload
-        fname = file.filename or ""
-        if not fname.lower().endswith(".zip"):
-            raise HTTPException(status_code=400, detail="Web app must be a ZIP file")
-
         asset_id = str(uuid.uuid4())
-        zip_filename = f"{asset_id}.zip"
-        zip_path = _media_dir / zip_filename
-
-        file_size = 0
-        try:
-            with open(zip_path, "wb") as f:
-                while chunk := await file.read(1024 * 1024):
-                    f.write(chunk)
-                    file_size += len(chunk)
-        except Exception:
-            zip_path.unlink(missing_ok=True)
-            raise HTTPException(status_code=500, detail="File upload failed")
-
-        if not zipfile.is_zipfile(zip_path):
-            zip_path.unlink(missing_ok=True)
-            raise HTTPException(status_code=400, detail="File is not a valid ZIP archive")
-
-        try:
-            manifest = _extract_webapp(zip_path, asset_id)
-        except HTTPException:
-            zip_path.unlink(missing_ok=True)
-            shutil.rmtree(_media_dir / "webapps" / asset_id, ignore_errors=True)
-            raise
-
+        zip_path, file_size, manifest = await _upload_and_extract_webapp(file, asset_id)
         content_hash = compute_content_hash(zip_path)
+        fname = file.filename or ""
         asset = Asset(
             id=asset_id,
             name=name or fname.rsplit(".", 1)[0],
@@ -530,45 +538,18 @@ async def replace_asset(
 
     # Webapp replacement: accept new ZIP, re-extract
     if asset.asset_type == "webapp":
-        fname = file.filename or ""
-        if not fname.lower().endswith(".zip"):
-            raise HTTPException(status_code=400, detail="Web app must be a ZIP file")
-
-        zip_path = _media_dir / f"{asset.id}.zip"
+        # Remove old extracted files before re-upload
         old_zip = _media_dir / f"{asset.id}.zip"
         old_zip.unlink(missing_ok=True)
+        shutil.rmtree(_media_dir / "webapps" / asset.id, ignore_errors=True)
 
-        file_size = 0
-        try:
-            with open(zip_path, "wb") as f:
-                while chunk := await file.read(1024 * 1024):
-                    f.write(chunk)
-                    file_size += len(chunk)
-        except Exception:
-            zip_path.unlink(missing_ok=True)
-            raise HTTPException(status_code=500, detail="File upload failed")
-
-        if not zipfile.is_zipfile(zip_path):
-            zip_path.unlink(missing_ok=True)
-            raise HTTPException(status_code=400, detail="File is not a valid ZIP archive")
-
-        # Remove old extracted files and re-extract
-        webapp_dir = _media_dir / "webapps" / asset.id
-        shutil.rmtree(webapp_dir, ignore_errors=True)
-
-        try:
-            manifest = _extract_webapp(zip_path, asset.id)
-        except HTTPException:
-            zip_path.unlink(missing_ok=True)
-            shutil.rmtree(webapp_dir, ignore_errors=True)
-            raise
-
+        zip_path, file_size, manifest = await _upload_and_extract_webapp(file, asset.id)
         asset.file_size = file_size
         asset.content_hash = compute_content_hash(zip_path)
         asset.webapp_manifest = json.dumps(manifest)
 
         await audit(session, action="replace", entity_type="asset", entity_id=asset_id,
-                    details={"name": asset.name, "new_file": fname, "files": len(manifest)},
+                    details={"name": asset.name, "new_file": file.filename, "files": len(manifest)},
                     token=_admin, request=request)
         await session.commit()
         await session.refresh(asset)

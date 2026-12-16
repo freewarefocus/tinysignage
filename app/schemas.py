@@ -21,7 +21,7 @@ class AssetOut(BaseModel):
     file_size: int | None = None
     thumbnail_path: str | None = None
     content_hash: str | None = None
-    webapp_manifest: str | None = None
+    webapp_manifest: list | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
